@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>The Last Light — a point and click tale</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Ctext y='13' font-size='13'%3E%F0%9F%95%AF%3C/text%3E%3C/svg%3E">
+<style>
+  html, body { margin: 0; padding: 0; background: #101a30; height: 100%; }
+  body { display: flex; align-items: center; justify-content: center; }
+  #wrap { width: min(100vw, 177.78vh); aspect-ratio: 1280 / 720; }
+  canvas { display: block; width: 100%; height: 100%; cursor: default; }
+</style>
+</head>
+<body>
+<div id="wrap"><canvas id="game" width="1280" height="720"></canvas></div>
+<script type="module">
+import { createGame, HOTSPOTS, SCREEN_TITLE, SCREEN_PLAY, SCREEN_WIN } from './src/world.js';
+import { VIEW, LAYOUT, PALETTE, INK, FONT, FONT_UI, TIMING, BEST_KEY } from './src/config.js';
+import { FLAGS } from './src/logic.mjs';
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+const W = VIEW.width, H = VIEW.height;
+
+// ---- tiny drawing helpers (the painter's hand) ----
+function rr(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+function inkStroke() { ctx.strokeStyle = INK; ctx.lineWidth = 2; ctx.stroke(); }
+function fill(c) { ctx.fillStyle = c; }
+function circle(x, y, r) { ctx.beginPath(); ctx.arc(x, y, r, 0, Math.PI * 2); ctx.fill(); }
+function flame(x, y, h, w, c) {
+  ctx.beginPath();
+  ctx.moveTo(x, y);
+  ctx.bezierCurveTo(x - w, y - h * 0.4, x - w * 0.5, y - h, x, y - h * 1.15);
+  ctx.bezierCurveTo(x + w * 0.5, y - h, x + w, y - h * 0.4, x, y);
+  ctx.closePath();
+  ctx.fillStyle = c;
+  ctx.fill();
+}
+function glyph(id, x, y, s) {
+  // Inventory glyphs, drawn not emoji: one small picture per item.
+  ctx.save();
+  ctx.translate(x, y);
+  ctx.lineWidth = 2;
+  ctx.strokeStyle = INK;
+  if (id === 'letter') {
+    fill('#f3e9d2'); rr(-14 * s, -10 * s, 28 * s, 20 * s, 2 * s); ctx.fill(); inkStroke();
+    ctx.beginPath(); ctx.moveTo(-14 * s, -10 * s); ctx.lineTo(0, 2 * s); ctx.lineTo(14 * s, -10 * s); ctx.stroke();
+    fill('#b34a1d'); circle(0, 2 * s, 4 * s);
+  } else if (id === 'matchesDamp' || id === 'matchesDry') {
+    fill(id === 'matchesDamp' ? '#5d7d8c' : '#c9a24a'); rr(-13 * s, -8 * s, 26 * s, 16 * s, 2 * s); ctx.fill(); inkStroke();
+    ctx.strokeStyle = '#f3e9d2'; ctx.lineWidth = 1.5;
+    for (let i = -1; i <= 1; i++) {
+      ctx.beginPath(); ctx.moveTo(i * 7 * s, -8 * s); ctx.lineTo(i * 7 * s, -13 * s); ctx.stroke();
+      fill('#f08c2e'); circle(i * 7 * s, -14 * s, 2 * s);
+    }
+    if (id === 'matchesDamp') { ctx.strokeStyle = '#274b63'; ctx.lineWidth = 1.5; ctx.beginPath(); ctx.moveTo(-13 * s, 4 * s); ctx.lineTo(13 * s, -2 * s); ctx.stroke(); }
+  } else if (id === 'key') {
+    ctx.strokeStyle = '#c9a24a'; ctx.lineWidth = 3;
+    ctx.beginPath(); ctx.arc(-6 * s, 0, 6 * s, 0, Math.PI * 2); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(0, 0); ctx.lineTo(14 * s, 0); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(9 * s, 0); ctx.lineTo(9 * s, 6 * s); ctx.moveTo(13 * s, 0); ctx.lineTo(13 * s, 5 * s); ctx.stroke();
+  } else if (id === 'oil') {
+    fill('#2a2a2a'); rr(-12 * s, -6 * s, 24 * s, 18 * s, 3 * s); ctx.fill(); inkStroke();
+    ctx.strokeStyle = '#8f6f2a'; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(-12 * s, -6 * s); ctx.quadraticCurveTo(-16 * s, -14 * s, -6 * s, -13 * s); ctx.stroke();
+    fill('#c9a24a'); rr(4 * s, -12 * s, 8 * s, 6 * s, 2 * s); ctx.fill();
+  } else if (id === 'cloth') {
+    fill('#d8cfc0'); rr(-14 * s, -8 * s, 28 * s, 16 * s, 3 * s); ctx.fill(); inkStroke();
+    ctx.strokeStyle = '#8a6a4e'; ctx.lineWidth = 1.5;
+    ctx.beginPath(); ctx.moveTo(-14 * s, 0); ctx.lineTo(14 * s, 0); ctx.moveTo(0, -8 * s); ctx.lineTo(0, 8 * s); ctx.stroke();
+  }
+  ctx.restore();
+}
+
+// ---- the game ----
+let sound = null; // attached by the sound engine (second pass)
+const game = createGame((type) => {
+  if (sound) sound(type);
+  if (type === 'win' && !staging) saveBest(game.elapsedSeconds());
+});
+let hover = null;
+let shownChars = 0;
+let lastDialogue = '';
+let frozenT = null; // set when a ?shot= stage freezes the scene
+let staged = null; // { moves, seconds } shown on the win screen for staged shots
+
+function fmtTime(s) {
+  const m = Math.floor(s / 60), r = s % 60;
+  return m + ':' + String(r).padStart(2, '0');
+}
+
+function bestSeconds() {
+  try { const v = localStorage.getItem(BEST_KEY); return v === null ? null : Number(v); } catch { return null; }
+}
+function saveBest(s) {
+  try {
+    const b = bestSeconds();
+    if (b === null || s < b) localStorage.setItem(BEST_KEY, String(s));
+  } catch { /* private mode: no best kept */ }
+}
+
+// ---- scene painting ----
+function drawWindow(t) {
+  // Frame
+  fill('#4a3423'); rr(545, 60, 190, 190, 6); ctx.fill();
+  // Dusk sky
+  const sky = ctx.createLinearGradient(0, 70, 0, 240);
+  sky.addColorStop(0, PALETTE.skyNight); sky.addColorStop(0.55, '#7a5a7a'); sky.addColorStop(1, PALETTE.skyDusk);
+  fill(sky); ctx.fillRect(555, 70, 170, 170);
+  // Moon
+  fill('#f3e9d2'); circle(690, 100, 14);
+  fill(PALETTE.skyNight); circle(684, 96, 12);
+  // Sea
+  fill(PALETTE.sea); ctx.fillRect(555, 185, 170, 55);
+  ctx.strokeStyle = 'rgba(243,233,210,0.5)'; ctx.lineWidth = 1.5;
+  for (let i = 0; i < 3; i++) {
+    ctx.beginPath(); ctx.moveTo(565 + i * 8, 200 + i * 12); ctx.lineTo(600 + i * 20, 200 + i * 12); ctx.stroke();
+  }
+  // The Meridian, feeling her way in
+  ctx.fillStyle = '#101a30';
+  ctx.fillRect(600, 178, 52, 10);
+  ctx.fillRect(618, 168, 6, 10);
+  fill('#ffd97a'); circle(644, 173, 3);
+  // Mullions
+  fill('#4a3423'); ctx.fillRect(635, 70, 10, 170); ctx.fillRect(555, 150, 170, 10);
+  inkStroke();
+}
+
+function drawFireplace(t) {
+  // Stone arch
+  fill(PALETTE.stone); rr(330, 300, 170, 190, 10); ctx.fill(); inkStroke();
+  fill(PALETTE.stoneDark); rr(350, 330, 130, 160, 8); ctx.fill();
+  // Firebox
+  fill('#1c1008'); rr(365, 360, 100, 120, 6); ctx.fill();
+  // Fire: three tongues, flickering with time (frozen when staged)
+  const f1 = 1 + 0.12 * Math.sin(t * 11) + 0.06 * Math.sin(t * 23 + 1);
+  const f2 = 1 + 0.12 * Math.sin(t * 13 + 2) + 0.06 * Math.sin(t * 29);
+  flame(415, 478, 52 * f1, 20, PALETTE.fireEdge);
+  flame(415, 478, 40 * f2, 14, PALETTE.fireMid);
+  flame(415, 478, 26, 9, PALETTE.fireCore);
+  // Hearth glow
+  const glow = ctx.createRadialGradient(415, 470, 10, 415, 470, 130);
+  glow.addColorStop(0, 'rgba(255, 202, 106, 0.35)'); glow.addColorStop(1, 'rgba(255, 202, 106, 0)');
+  fill(glow); ctx.fillRect(285, 340, 260, 160);
+  // Mantel + candles
+  fill(PALETTE.wainscot); rr(320, 288, 190, 16, 4); ctx.fill(); inkStroke();
+  fill('#f3e9d2'); ctx.fillRect(350, 268, 8, 20); ctx.fillRect(470, 268, 8, 20);
+  fill('#ffd97a'); circle(354, 264, 4); circle(474, 264, 4);
+}
+
+function drawTomas() {
+  // Chair
+  fill('#4a3423'); rr(150, 300, 26, 190, 6); ctx.fill(); inkStroke();
+  fill('#4a3423'); rr(150, 440, 150, 22, 6); ctx.fill(); inkStroke();
+  // Shawl-wrapped torso, facing the fire
+  fill('#3d4a2e'); rr(176, 360, 96, 110, 26); ctx.fill(); inkStroke();
+  // Head + cap + beard
+  fill('#d8b48f'); circle(228, 330, 26);
+  fill('#e8e4da'); // beard
+  ctx.beginPath(); ctx.moveTo(206, 336); ctx.quadraticCurveTo(228, 396, 250, 336); ctx.closePath(); ctx.fill();
+  fill('#3d4a2e'); // cap
+  ctx.beginPath(); ctx.arc(228, 322, 26, Math.PI, 0); ctx.closePath(); ctx.fill();
+  ctx.fillRect(200, 312, 56, 8);
+  // Eye, nose, moustache
+  fill(INK); circle(240, 328, 2.5);
+  ctx.strokeStyle = INK; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(250, 330); ctx.lineTo(256, 338); ctx.stroke();
+  // Hands, folded
+  fill('#d8b48f'); circle(262, 420, 10); circle(246, 426, 10);
+}
+
+function drawLamp(state) {
+  const lit = state.flags.includes(FLAGS.lampLit);
+  const oiled = state.flags.includes(FLAGS.lampOiled);
+  const cleaned = state.flags.includes(FLAGS.lensCleaned);
+  // Table
+  fill('#4a3423'); ctx.fillRect(790, 420, 140, 14); ctx.fillRect(800, 434, 12, 56); ctx.fillRect(908, 434, 12, 56);
+  // Brass stand + glass chamber
+  fill(PALETTE.brassDark); rr(838, 400, 44, 20, 4); ctx.fill(); inkStroke();
+  fill(PALETTE.brass); ctx.fillRect(856, 330, 8, 72);
+  fill(lit ? '#fff3c4' : (cleaned ? '#cfe0e8' : '#9aa5a0'));
+  rr(832, 252, 56, 80, 14); ctx.fill(); inkStroke();
+  // Wick + flame
+  fill('#2a1c10'); ctx.fillRect(856, 322, 8, 10);
+  if (lit) {
+    flame(860, 322, 34, 12, PALETTE.fireEdge);
+    flame(860, 322, 24, 8, PALETTE.fireMid);
+    flame(860, 322, 14, 5, PALETTE.fireCore);
+    const glow = ctx.createRadialGradient(860, 290, 8, 860, 290, 260);
+    glow.addColorStop(0, 'rgba(255, 217, 122, 0.55)'); glow.addColorStop(1, 'rgba(255, 217, 122, 0)');
+    fill(glow); ctx.fillRect(600, 30, 520, 520);
+    // Beam out of the window
+    ctx.save(); ctx.globalAlpha = 0.35; fill('#ffe9a8');
+    ctx.beginPath(); ctx.moveTo(700, 150); ctx.lineTo(560, 120); ctx.lineTo(560, 200); ctx.lineTo(700, 180); ctx.closePath(); ctx.fill();
+    ctx.restore();
+  } else if (oiled) {
+    fill('rgba(255,217,122,0.25)'); circle(860, 290, 26);
+  }
+  // Cap
+  fill(PALETTE.brassDark); rr(840, 240, 40, 14, 6); ctx.fill(); inkStroke();
+}
+
+function drawFurniture(state) {
+  // Framed sea chart
+  fill('#4a3423'); rr(758, 96, 180, 122, 4); ctx.fill(); inkStroke();
+  fill('#d8cfc0'); ctx.fillRect(768, 106, 160, 102);
+  ctx.strokeStyle = '#274b63'; ctx.lineWidth = 1.5;
+  ctx.beginPath(); ctx.moveTo(768, 190); ctx.quadraticCurveTo(840, 150, 928, 170); ctx.stroke();
+  ctx.beginPath(); ctx.moveTo(800, 106); ctx.lineTo(820, 208); ctx.moveTo(880, 106); ctx.lineTo(860, 208); ctx.stroke();
+  fill('#b34a1d'); circle(848, 168, 4);
+  // Cupboard
+  fill('#5d4128'); rr(1000, 90, 150, 270, 6); ctx.fill(); inkStroke();
+  if (state.flags.includes(FLAGS.cupboardOpen)) {
+    fill('#1c1008'); rr(1012, 102, 126, 236, 4); ctx.fill();
+    if (!state.flags.includes(FLAGS.oilTaken)) { glyph('oil', 1075, 200, 1.6); }
+    fill('#5d4128'); ctx.fillRect(1000, 90, 18, 270);
+  } else {
+    ctx.strokeStyle = INK; ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.moveTo(1075, 96); ctx.lineTo(1075, 354); ctx.stroke();
+    fill(PALETTE.brass); circle(1066, 230, 5); circle(1084, 230, 5);
+  }
+  // Drawer chest
+  fill('#6d5138'); rr(985, 380, 130, 90, 4); ctx.fill(); inkStroke();
+  ctx.strokeStyle = INK; ctx.beginPath(); ctx.moveTo(985, 425); ctx.lineTo(1115, 425); ctx.stroke();
+  fill(PALETTE.brass); circle(1050, 402, 4); circle(1050, 447, 4);
+  // Flowerpot on the sill
+  fill('#b34a1d'); ctx.beginPath(); ctx.moveTo(700, 240); ctx.lineTo(760, 240); ctx.lineTo(752, 270); ctx.lineTo(708, 270); ctx.closePath(); ctx.fill(); inkStroke();
+  fill('#3d6a2e');
+  circle(716, 232, 10); circle(730, 226, 12); circle(746, 232, 10);
+  fill('#c94a6a'); circle(730, 224, 4); circle(744, 234, 4);
+  // Cat, asleep on the rug
+  ctx.fillStyle = '#3a3a44';
+  ctx.beginPath(); ctx.ellipse(535, 495, 55, 18, 0, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.arc(588, 488, 14, 0, Math.PI * 2); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(578, 478); ctx.lineTo(582, 466); ctx.lineTo(588, 478); ctx.closePath(); ctx.fill();
+  ctx.beginPath(); ctx.moveTo(592, 478); ctx.lineTo(596, 466); ctx.lineTo(600, 478); ctx.closePath(); ctx.fill();
+  ctx.strokeStyle = '#3a3a44'; ctx.lineWidth = 5;
+  ctx.beginPath(); ctx.moveTo(482, 500); ctx.quadraticCurveTo(460, 510, 470, 488); ctx.stroke();
+}
+
+function drawScene(t) {
+  const state = game.state;
+  // Wall + wainscot + floor
+  const wall = ctx.createLinearGradient(0, 0, 0, 556);
+  wall.addColorStop(0, PALETTE.wall); wall.addColorStop(1, PALETTE.wallDark);
+  fill(wall); ctx.fillRect(0, 0, W, 556);
+  fill(PALETTE.wainscot); ctx.fillRect(0, 400, W, 90);
+  ctx.strokeStyle = 'rgba(42,28,16,0.6)'; ctx.lineWidth = 1;
+  for (let x = 0; x < W; x += 90) { ctx.beginPath(); ctx.moveTo(x, 400); ctx.lineTo(x, 490); ctx.stroke(); }
+  fill(PALETTE.floor); ctx.fillRect(0, 490, W, 66);
+  fill(PALETTE.floorDark);
+  for (let y = 506; y < 556; y += 16) ctx.fillRect(0, y, W, 2);
+  // Rug
+  fill('#7a3a2e'); ctx.beginPath(); ctx.ellipse(535, 512, 150, 34, 0, 0, Math.PI * 2); ctx.fill(); inkStroke();
+  fill('#a85a3a'); ctx.beginPath(); ctx.ellipse(535, 512, 120, 24, 0, 0, Math.PI * 2); ctx.fill();
+  drawWindow(t);
+  drawFurniture(state);
+  drawFireplace(t);
+  drawTomas();
+  drawLamp(state);
+  // Vignette + grain
+  const vg = ctx.createRadialGradient(640, 280, 260, 640, 280, 760);
+  vg.addColorStop(0, 'rgba(0,0,0,0)'); vg.addColorStop(1, 'rgba(20,12,6,0.35)');
+  fill(vg); ctx.fillRect(0, 0, W, 556);
+  // Chores chip
+  const done = game.choresDone();
+  fill('rgba(20,12,6,0.72)'); rr(1050, 12, 218, 30, 15); ctx.fill();
+  ctx.fillStyle = PALETTE.text; ctx.font = '15px ' + FONT_UI; ctx.textAlign = 'left'; ctx.textBaseline = 'middle';
+  ctx.fillText('Lamp chores  ' + done + ' / 3   ·   ' + fmtTime(game.elapsedSeconds()), 1062, 28);
+  // Hotspot hints
+  const showAll = game.showHints;
+  for (const h of HOTSPOTS) {
+    const isHover = hover && hover.id === h.id;
+    if (!showAll && !isHover) continue;
+    ctx.save();
+    ctx.setLineDash([8, 6]);
+    ctx.strokeStyle = isHover ? PALETTE.hotspot : 'rgba(255,233,168,0.55)';
+    ctx.lineWidth = isHover ? 3 : 2;
+    rr(h.x, h.y, h.w, h.h, 12); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.font = 'bold 14px ' + FONT_UI; ctx.textAlign = 'center';
+    const tw = ctx.measureText(h.label).width + 16;
+    const lx = Math.min(Math.max(h.x + h.w / 2 - tw / 2, 8), W - tw - 8);
+    const ly = Math.max(h.y - 26, 8);
+    fill('rgba(20,12,6,0.85)'); rr(lx, ly, tw, 22, 11); ctx.fill();
+    ctx.fillStyle = PALETTE.hotspot; ctx.fillText(h.label, lx + tw / 2, ly + 12);
+    ctx.restore();
+  }
+  if (game.selected) {
+    ctx.font = '14px ' + FONT_UI; ctx.textAlign = 'left';
+    ctx.fillStyle = PALETTE.muted;
+    ctx.fillText('Holding: ' + game.items.find((i) => i.id === game.selected).name + ' — click a hotspot to use it, Esc to put it away.', 24, 546);
+  }
+}
+
+function drawDialogue() {
+  const d = game.dialogue;
+  fill(PALETTE.panel); ctx.fillRect(0, LAYOUT.dialogueY, W, LAYOUT.dialogueHeight);
+  ctx.strokeStyle = PALETTE.panelEdge; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, LAYOUT.dialogueY + 1); ctx.lineTo(W, LAYOUT.dialogueY + 1); ctx.stroke();
+  ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  ctx.fillStyle = PALETTE.brass; ctx.font = 'bold 15px ' + FONT_UI;
+  ctx.fillText(d.speaker.toUpperCase(), 24, LAYOUT.dialogueY + 26);
+  ctx.fillStyle = PALETTE.text;
+  const text = d.text.slice(0, shownChars);
+  // Shrink the line until it fits the bar on one row — a wrapped second row
+  // would fall under the inventory strip, which is painted after this.
+  let size = 21;
+  ctx.font = size + 'px ' + FONT;
+  while (size > 16 && ctx.measureText(text).width > W - 48) { size -= 1; ctx.font = size + 'px ' + FONT; }
+  wrapText(text, 24, LAYOUT.dialogueY + 56, W - 48, 26);
+}
+function wrapText(text, x, y, maxW, lh) {
+  const words = text.split(' ');
+  let line = '';
+  for (const w of words) {
+    const test = line ? line + ' ' + w : w;
+    if (ctx.measureText(test).width > maxW && line) { ctx.fillText(line, x, y); y += lh; line = w; }
+    else line = test;
+  }
+  ctx.fillText(line, x, y);
+}
+
+function drawInventory() {
+  fill('#1c130c'); ctx.fillRect(0, LAYOUT.inventoryY, W, LAYOUT.inventoryHeight);
+  ctx.strokeStyle = PALETTE.panelEdge; ctx.lineWidth = 2;
+  ctx.beginPath(); ctx.moveTo(0, LAYOUT.inventoryY + 1); ctx.lineTo(W, LAYOUT.inventoryY + 1); ctx.stroke();
+  ctx.fillStyle = PALETTE.muted; ctx.font = '13px ' + FONT_UI; ctx.textAlign = 'left'; ctx.textBaseline = 'alphabetic';
+  ctx.fillText('INVENTORY  —  click an item, then click where to use it  (H: hints)', 24, LAYOUT.inventoryY + 18);
+  const items = game.items;
+  items.forEach((item, i) => {
+    const sx = 24 + i * 92, sy = 660;
+    const sel = game.selected === item.id;
+    fill(sel ? '#3d2f16' : '#2a1c10'); rr(sx, sy, 84, 56, 8); ctx.fill();
+    ctx.strokeStyle = sel ? PALETTE.hotspot : '#6d5138'; ctx.lineWidth = sel ? 3 : 1.5; rr(sx, sy, 84, 56, 8); ctx.stroke();
+    glyph(item.id, sx + 42, sy + 23, 1);
+    ctx.fillStyle = PALETTE.text; ctx.font = '12px ' + FONT_UI; ctx.textAlign = 'center';
+    ctx.fillText(item.name, sx + 42, sy + 49);
+  });
+}
+
+function drawTitle(t) {
+  // Night sea behind the title
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, PALETTE.nightDeep); sky.addColorStop(0.6, PALETTE.night); sky.addColorStop(1, '#0a1226');
+  fill(sky); ctx.fillRect(0, 0, W, H);
+  fill('#f3e9d2'); circle(1050, 130, 26);
+  // Sea + the Meridian's light
+  fill(PALETTE.sea); ctx.fillRect(0, 520, W, 200);
+  ctx.strokeStyle = 'rgba(243,233,210,0.4)';
+  for (let i = 0; i < 6; i++) { ctx.beginPath(); ctx.moveTo(120 + i * 60, 560 + i * 18); ctx.lineTo(260 + i * 60, 560 + i * 18); ctx.stroke(); }
+  fill('#101a30'); ctx.fillRect(560, 500, 120, 22); ctx.fillRect(610, 480, 12, 22);
+  fill('#ffd97a'); circle(668, 490, 5);
+  // The lamp, lit, on its rock
+  fill(PALETTE.brassDark); rr(600, 300, 80, 30, 6); ctx.fill();
+  fill(PALETTE.brass); ctx.fillRect(634, 210, 12, 92);
+  const glow = ctx.createRadialGradient(640, 180, 10, 640, 180, 300);
+  glow.addColorStop(0, 'rgba(255, 217, 122, 0.8)'); glow.addColorStop(1, 'rgba(255, 217, 122, 0)');
+  fill(glow); ctx.fillRect(340, 0, 600, 420);
+  fill('#fff3c4'); rr(612, 130, 56, 82, 16); ctx.fill(); inkStroke();
+  flame(640, 210, 40 + 4 * Math.sin(t * 9), 14, PALETTE.fireMid);
+  // Beam to the ship
+  ctx.save(); ctx.globalAlpha = 0.3; fill('#ffe9a8');
+  ctx.beginPath(); ctx.moveTo(640, 170); ctx.lineTo(680, 480); ctx.lineTo(560, 500); ctx.lineTo(640, 190); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  // Title
+  ctx.textAlign = 'center';
+  ctx.fillStyle = PALETTE.text; ctx.font = '64px ' + FONT;
+  ctx.fillText('The Last Light', 640, 400);
+  ctx.fillStyle = PALETTE.muted; ctx.font = '20px ' + FONT;
+  ctx.fillText('A lighthouse keeper\u2019s tale — light the great lamp before dawn', 640, 440);
+  const b = bestSeconds();
+  ctx.fillStyle = PALETTE.brass; ctx.font = 'bold 18px ' + FONT_UI;
+  ctx.fillText(b === null ? 'Click to begin' : 'Click to begin  ·  Best: ' + fmtTime(b), 640, 500);
+  ctx.fillStyle = PALETTE.muted; ctx.font = '14px ' + FONT_UI;
+  ctx.fillText('Click hotspots to look and use things  ·  H shows hints  ·  M mutes sound', 640, 660);
+}
+
+function drawWin(t) {
+  // Dawn over the water
+  const sky = ctx.createLinearGradient(0, 0, 0, H);
+  sky.addColorStop(0, '#2c3e63'); sky.addColorStop(0.55, '#e8a06a'); sky.addColorStop(1, '#f3d9a8');
+  fill(sky); ctx.fillRect(0, 0, W, H);
+  fill('#fff3c4'); circle(640, 190, 44);
+  fill(PALETTE.sea); ctx.fillRect(0, 480, W, 240);
+  ctx.strokeStyle = 'rgba(255,243,196,0.6)';
+  for (let i = 0; i < 5; i++) { ctx.beginPath(); ctx.moveTo(200 + i * 90, 520 + i * 22); ctx.lineTo(420 + i * 90, 520 + i * 22); ctx.stroke(); }
+  // Lamp beam + the Meridian rounding the point, safe
+  ctx.save(); ctx.globalAlpha = 0.5; fill('#ffe9a8');
+  ctx.beginPath(); ctx.moveTo(640, 200); ctx.lineTo(900, 500); ctx.lineTo(760, 520); ctx.lineTo(620, 220); ctx.closePath(); ctx.fill();
+  ctx.restore();
+  fill('#101a30'); ctx.fillRect(760, 470, 150, 26); ctx.fillRect(820, 446, 14, 26);
+  fill('#ffd97a'); circle(898, 458, 5);
+  // Tomas + Wren on the rocks
+  fill('#3d4a2e'); rr(300, 560, 60, 80, 20); ctx.fill();
+  fill('#d8b48f'); circle(330, 548, 18);
+  fill('#e8e4da'); ctx.beginPath(); ctx.moveTo(316, 552); ctx.quadraticCurveTo(330, 590, 344, 552); ctx.closePath(); ctx.fill();
+  fill('#5d4128'); rr(380, 580, 44, 60, 16); ctx.fill();
+  fill('#d8b48f'); circle(402, 568, 15);
+  fill('#2a1c10'); ctx.beginPath(); ctx.arc(402, 560, 15, Math.PI, 0); ctx.closePath(); ctx.fill();
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#2a1c10'; ctx.font = '56px ' + FONT;
+  ctx.fillText('The Meridian is safe.', 640, 120);
+  ctx.font = '20px ' + FONT;
+  ctx.fillText('Dawn breaks over the water, and the lamp still burns.', 640, 158);
+  const mv = staged ? staged.moves : game.moves;
+  const sc = staged ? staged.seconds : game.elapsedSeconds();
+  ctx.fillStyle = '#2a1c10'; ctx.font = 'bold 18px ' + FONT_UI;
+  ctx.fillText(mv + ' moves  ·  ' + fmtTime(sc) + (bestSeconds() !== null ? '  ·  Best: ' + fmtTime(bestSeconds()) : ''), 640, 640);
+  ctx.fillStyle = '#5d4128'; ctx.font = '15px ' + FONT_UI;
+  ctx.fillText('Click to play again', 640, 672);
+}
+
+// ---- main loop ----
+let raf = 0;
+let startMs = performance.now();
+function frame(now) {
+  const t = frozenT !== null ? frozenT : (now - startMs) / 1000;
+  ctx.clearRect(0, 0, W, H);
+  ctx.textBaseline = 'alphabetic';
+  if (game.screen === SCREEN_TITLE) drawTitle(t);
+  else if (game.screen === SCREEN_WIN) drawWin(t);
+  else {
+    drawScene(t);
+    drawDialogue();
+    drawInventory();
+    // Typewriter advance
+    if (game.dialogue.text !== lastDialogue) { lastDialogue = game.dialogue.text; shownChars = 0; }
+    if (shownChars < game.dialogue.text.length) {
+      shownChars = Math.min(game.dialogue.text.length, shownChars + 1);
+    }
+  }
+  raf = requestAnimationFrame(frame);
+}
+
+// ---- input ----
+function toScene(e) {
+  const r = canvas.getBoundingClientRect();
+  return { x: (e.clientX - r.left) / r.width * W, y: (e.clientY - r.top) / r.height * H };
+}
+canvas.addEventListener('mousemove', (e) => {
+  if (game.screen !== SCREEN_PLAY) { hover = null; return; }
+  const p = toScene(e);
+  hover = p.y < LAYOUT.sceneHeight ? game.hotspotAt(p.x, p.y) : null;
+  canvas.style.cursor = hover ? 'pointer' : 'default';
+});
+canvas.addEventListener('click', (e) => {
+  const p = toScene(e);
+  if (sound) sound('click');
+  if (game.screen === SCREEN_TITLE) { game.start(); return; }
+  if (game.screen === SCREEN_WIN) { game.start(); return; }
+  if (p.y >= LAYOUT.inventoryY) {
+    const id = game.inventoryHit(p.x, p.y);
+    if (id) game.selectItem(id);
+    return;
+  }
+  if (p.y >= LAYOUT.dialogueY && p.y < LAYOUT.inventoryY) {
+    shownChars = game.dialogue.text.length;
+    game.advanceDialogue();
+    return;
+  }
+  const h = game.hotspotAt(p.x, p.y);
+  if (h) game.useHotspot(h);
+});
+
+// ---- sound engine: small WebAudio sketches, no audio files ----
+const SoundFX = {
+  ctx: null, muted: false,
+  ensure() {
+    if (!this.ctx) { try { this.ctx = new (window.AudioContext || window.webkitAudioContext)(); } catch { return null; } }
+    if (this.ctx.state === 'suspended') this.ctx.resume();
+    return this.ctx;
+  },
+  tone(freq, dur, type, vol, delay) {
+    const ac = this.ensure(); if (!ac || this.muted) return;
+    const t0 = ac.currentTime + (delay || 0);
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = type || 'sine'; o.frequency.value = freq;
+    g.gain.setValueAtTime(0, t0);
+    g.gain.linearRampToValueAtTime(vol || 0.1, t0 + 0.01);
+    g.gain.exponentialRampToValueAtTime(0.0001, t0 + dur);
+    o.connect(g); g.connect(ac.destination);
+    o.start(t0); o.stop(t0 + dur + 0.05);
+  },
+  noise(dur, vol) {
+    const ac = this.ensure(); if (!ac || this.muted) return;
+    const len = Math.floor(ac.sampleRate * dur);
+    const buf = ac.createBuffer(1, len, ac.sampleRate);
+    const d = buf.getChannelData(0);
+    for (let i = 0; i < len; i++) d[i] = (Math.random() * 2 - 1) * (1 - i / len);
+    const src = ac.createBufferSource(); src.buffer = buf;
+    const g = ac.createGain(); g.gain.value = vol || 0.08;
+    const f = ac.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 900;
+    src.connect(f); f.connect(g); g.connect(ac.destination); src.start();
+  },
+  play(type) {
+    if (this.muted && type !== 'unmute') return;
+    switch (type) {
+      case 'click': this.tone(660, 0.06, 'triangle', 0.06); break;
+      case 'select': this.tone(520, 0.07, 'triangle', 0.07); break;
+      case 'talk': case 'look': this.tone(440, 0.08, 'sine', 0.05); break;
+      case 'pickup': this.tone(523, 0.12, 'sine', 0.1); this.tone(784, 0.18, 'sine', 0.1, 0.09); break;
+      case 'unlock': this.tone(220, 0.1, 'square', 0.05); this.tone(659, 0.15, 'sine', 0.09, 0.08); break;
+      case 'pour': this.noise(0.5, 0.07); break;
+      case 'clean': this.tone(880, 0.1, 'sine', 0.06); this.tone(1174, 0.14, 'sine', 0.06, 0.08); break;
+      case 'light': this.tone(392, 0.15, 'sine', 0.09); this.tone(523, 0.15, 'sine', 0.09, 0.12); this.tone(659, 0.3, 'sine', 0.1, 0.24); break;
+      case 'win': [523, 659, 784, 1046].forEach((f, i) => this.tone(f, 0.35, 'sine', 0.1, i * 0.14)); break;
+      case 'wrong': case 'locked': this.tone(160, 0.15, 'square', 0.05); break;
+      default: break;
+    }
+  },
+};
+sound = (type) => SoundFX.play(type);
+
+// ---- keyboard ----
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'h' || e.key === 'H') { if (game.screen === SCREEN_PLAY) game.toggleHints(); }
+  else if (e.key === 'Escape') { if (game.selected) game.selectItem(game.selected); }
+  else if (e.key === 'm' || e.key === 'M') { SoundFX.muted = !SoundFX.muted; }
+  else if (e.key === 'Enter' || e.key === ' ') {
+    if (game.screen === SCREEN_TITLE || game.screen === SCREEN_WIN) game.start();
+  }
+});
+
+// ---- staged shots (?shot=start|play|end, as the kit's shots.json asks) ----
+let staging = false;
+function byId(id) { return HOTSPOTS.find((h) => h.id === id); }
+function clickHotspot(id) { const h = byId(id); if (h) game.useHotspot(h); }
+function stageShot(name) {
+  if (name === 'start') { frozenT = 0; return true; }
+  if (name === 'play') {
+    frozenT = 0;
+    game.start();
+    game.toggleHints();
+    lastDialogue = game.dialogue.text;
+    shownChars = game.dialogue.text.length;
+    return true;
+  }
+  if (name === 'end') {
+    frozenT = 0;
+    staging = true;
+    game.start();
+    clickHotspot('flowerpot'); // brass key
+    game.selectItem('key'); clickHotspot('cupboard'); // unlock
+    clickHotspot('cupboard'); // take the oil can
+    clickHotspot('drawer'); // cleaning cloth
+    game.selectItem('oil'); clickHotspot('lamp'); // fill the lamp
+    game.selectItem('matchesDamp'); clickHotspot('fireplace'); // dry the matches
+    game.selectItem('cloth'); clickHotspot('lamp'); // wipe the lens
+    game.selectItem('matchesDry'); clickHotspot('lamp'); // strike — the lamp lights
+    staging = false;
+    staged = { moves: game.moves, seconds: 252 };
+    lastDialogue = game.dialogue.text;
+    shownChars = game.dialogue.text.length;
+    return true;
+  }
+  return false;
+}
+
+window.__game = game;
+window.__stageShot = stageShot;
+const params = new URLSearchParams(location.search);
+const shot = params.get('shot');
+if (shot) stageShot(shot);
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>
